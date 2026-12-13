@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# ビルド成果物
+build/
+dist/
+*.spec
+
+# 設置先ごとの設定(無ければ起動時に作られる)
+/setting.ini
