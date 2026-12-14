@@ -28,7 +28,7 @@ destination =
 ; 例: {yyyy}-{mm}    {yyyy}-{mm}-{dd}    {yyyy}/{yyyy}-{mm}-{dd}
 folder_rule = {yyyy}-{mm}
 
-; 取り込み元。通常は空欄(ボタンを押したときにSDカードやUSBを探します)。
+; 取り込み元。通常は空欄(ボタンを押したときにSDカードやUSB、カメラを探します)。
 ; 固定したい場合だけフォルダを指定します。
 source =
 
@@ -82,9 +82,10 @@ class Config:
     delete_duplicates: bool
     confirm_delete: bool
 
-    def options(self, source: str) -> core.Options:
+    def options(self, source) -> core.Options:
+        """sourceはフォルダのパスかカメラ。"""
         return core.Options(
-            source=Path(source),
+            source=Path(source) if isinstance(source, str) else source,
             destination=self.destination,
             folder_rule=self.folder_rule,
             check_duplicates=self.check_duplicates,

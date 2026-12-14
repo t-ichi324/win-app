@@ -10,11 +10,12 @@ set "APPDIR=%WORK%\dist\PhotoImporter"
 if not exist "%WORK%\ini-backup" mkdir "%WORK%\ini-backup"
 if exist "%APPDIR%\*.ini" copy /y "%APPDIR%\*.ini" "%WORK%\ini-backup\" >nul || goto :error
 if not exist "%WORK%\venv\Scripts\python.exe" python -m venv "%WORK%\venv" || goto :error
-"%WORK%\venv\Scripts\python" -m pip install --quiet PySide6-Essentials pyinstaller || goto :error
+"%WORK%\venv\Scripts\python" -m pip install --quiet PySide6-Essentials pywin32 pyinstaller || goto :error
 "%WORK%\venv\Scripts\python" -B -m PyInstaller --noconfirm --clean --windowed --name PhotoImporter ^
   --icon "%SRC%photo_importer\icon.ico" --add-data "%SRC%photo_importer\icon.ico;photo_importer" ^
   --workpath "%WORK%\build" --distpath "%WORK%\dist" --specpath "%WORK%" "%SRC%launcher.py" || goto :error
 copy /y README.md "%WORK%\dist\PhotoImporter\" >nul || goto :error
+copy /y diagnose.bat "%WORK%\dist\PhotoImporter\" >nul || goto :error
 if not exist dist mkdir dist
 powershell -NoProfile -Command "Compress-Archive -Force -Path (Join-Path $env:WORK 'dist\PhotoImporter') -DestinationPath 'dist\PhotoImporter.zip'" || goto :error
 if exist "%WORK%\ini-backup\*.ini" copy /y "%WORK%\ini-backup\*.ini" "%APPDIR%\" >nul || goto :error

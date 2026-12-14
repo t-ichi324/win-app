@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +14,7 @@ from threading import Event
 from typing import Callable
 
 from . import metadata
+from .mtp import Camera, CameraFile
 
 PHOTO_EXTS = {
     ".jpg", ".jpeg", ".heic", ".heif", ".hif", ".png", ".tif", ".tiff",
@@ -34,7 +36,7 @@ class Cancelled(Exception):
 
 @dataclass
 class Options:
-    source: Path
+    source: Path | Camera
     destination: Path
     folder_rule: str = "{yyyy}-{mm}"
     check_duplicates: bool = True
@@ -45,7 +47,7 @@ class Options:
 
 @dataclass
 class Item:
-    source: Path
+    source: Path | CameraFile
     size: int
     taken: datetime
     date_source: str
@@ -152,6 +154,20 @@ class DuplicateIndex:
                 continue
         return None
 
+    def find_same(self, name: str, size: int, modified: datetime) -> Path | None:
+        """内容を読まずに、名前(連番は無視)・大きさ・日時で同じ写真を探す。"""
+        stem, suffix = os.path.splitext(name)
+        pattern = re.compile(rf"{re.escape(stem)}(_\d+)?{re.escape(suffix)}", re.IGNORECASE)
+        for path in self._by_size.get(size, []):
+            try:
+                if pattern.fullmatch(path.name) and (
+                    abs(path.stat().st_mtime - modified.timestamp()) <= 2
+                ):
+                    return path
+            except OSError:
+                continue
+        return None
+
     def _digest(self, path: Path) -> str:
         if path not in self._digests:
             self._digests[path] = file_digest(path, self._cancel)
@@ -163,14 +179,16 @@ class DuplicateIndex:
 
 def validate(options: Options) -> None:
     """危険な指定を弾く。元と先が重なると、削除で唯一のコピーを失いかねない。"""
-    if not str(options.source).strip(" .") or not options.source.is_dir():
+    camera = isinstance(options.source, Camera)
+    if not camera and (not str(options.source).strip(" .") or not options.source.is_dir()):
         raise ValueError("取り込み元フォルダが見つかりません。")
     if not str(options.destination).strip(" .") or not options.destination.is_absolute():
         raise ValueError("取り込み先フォルダを指定してください。")
-    src = Path(os.path.normcase(os.path.realpath(options.source)))
-    dst = Path(os.path.normcase(os.path.realpath(options.destination)))
-    if src == dst or src in dst.parents or dst in src.parents:
-        raise ValueError("取り込み元と取り込み先が同じ、または入れ子になっています。")
+    if not camera:
+        src = Path(os.path.normcase(os.path.realpath(options.source)))
+        dst = Path(os.path.normcase(os.path.realpath(options.destination)))
+        if src == dst or src in dst.parents or dst in src.parents:
+            raise ValueError("取り込み元と取り込み先が同じ、または入れ子になっています。")
     format_folder(options.folder_rule, datetime.now())
 
 
@@ -179,6 +197,8 @@ def scan(
 ) -> list[Item]:
     validate(options)
     extensions = PHOTO_EXTS | (VIDEO_EXTS if options.include_videos else set())
+    if isinstance(options.source, Camera):
+        return _scan_camera(options, extensions, progress, cancel)
 
     files: list[Path] = []
     for folder, dirs, names in os.walk(options.source):
@@ -214,6 +234,36 @@ def scan(
         )
         if options.check_duplicates and duplicate is None and size >= 0:
             index.add(path, size)  # 取り込み元の中の重複も検出する
+    return items
+
+
+def _scan_camera(
+    options: Options, extensions: set[str], progress: Progress | None, cancel: Event | None
+) -> list[Item]:
+    """カメラは読み出しに時間がかかるので、ここでは一覧だけを作る。
+
+    撮影日時とフォルダは取り込みの時に読み出してから決める。取り込み済みの写真も消す場合は、
+    内容を照合する必要があるので、名前などでの判定はしない。
+    """
+    files = options.source.files(extensions, lambda: _check(cancel))
+    index = DuplicateIndex(cancel)
+    by_name = options.check_duplicates and not options.delete_duplicates
+    if by_name:
+        if progress:
+            progress(0, len(files), "取り込み先を確認中…")
+        index.add_tree(options.destination)
+
+    items = []
+    for file in files:
+        _check(cancel)
+        duplicate = None
+        if by_name and file.size is not None and file.modified:
+            duplicate = index.find_same(file.name, file.size, file.modified)
+        taken = file.modified or datetime(1970, 1, 1)
+        items.append(
+            Item(file, -1 if file.size is None else file.size, taken,
+                 metadata.SOURCE_MTIME, "", "", duplicate)
+        )
     return items
 
 
@@ -269,35 +319,63 @@ def _import_one(
     cancel: Event | None,
     on_fraction: Callable[[float], None],
 ) -> Result:
-    size = item.source.stat().st_size
+    source = item.source
+    if isinstance(source, Path):
+        return _store(options, item, source, source.unlink, index, cancel, on_fraction)
+
+    if item.duplicate_of and not options.delete_duplicates:
+        return Result(item, "duplicate", item.duplicate_of)
+    # カメラの写真は1件ずつPCに読み出してから、カードの写真と同じように扱う
+    with tempfile.TemporaryDirectory(prefix="PhotoImporter-", ignore_cleanup_errors=True) as work:
+        local = source.fetch(Path(work), cancel, lambda part: on_fraction(part * 0.5))
+        info = metadata.read_info(local)
+        item.taken, item.date_source, item.camera = info.taken, info.date_source, info.camera
+        item.folder = format_folder(options.folder_rule, info.taken, info.camera)
+        return _store(
+            options, item, local, source.delete, index, cancel,
+            lambda part: on_fraction(0.5 + part * 0.5),
+        )
+
+
+def _store(
+    options: Options,
+    item: Item,
+    path: Path,
+    remove: Callable[[], None],
+    index: DuplicateIndex,
+    cancel: Event | None,
+    on_fraction: Callable[[float], None],
+) -> Result:
+    """PCから読めるpathを保存先へ取り込む。removeは元の写真を消す処理。"""
+    size = path.stat().st_size
     if options.check_duplicates:
         # スキャン後に状況が変わっている可能性があるので、ここで判定し直す
-        existing = index.find(item.source, size)
+        existing = index.find(path, size)
         if existing:
             result = Result(item, "duplicate", existing)
             if options.delete_after_import and options.delete_duplicates:
                 # 削除の判断にはキャッシュを使わず、両方を読み直して照合する
-                if os.path.samefile(item.source, existing):
+                if os.path.samefile(path, existing):
                     result.message = "同じファイルのため削除しません"
-                elif file_digest(item.source, cancel) == file_digest(existing, cancel):
-                    _delete_source(result)
+                elif file_digest(path, cancel) == file_digest(existing, cancel):
+                    _delete_source(result, remove)
                 else:
                     result.message = "照合が一致しないため削除しません"
             return result
 
     folder = options.destination / item.folder
     folder.mkdir(parents=True, exist_ok=True)
-    target = copy_verified(item.source, folder, cancel, on_fraction)
+    target = copy_verified(path, folder, cancel, on_fraction)
     index.add(target, size)
     result = Result(item, "copied", target)
     if options.delete_after_import:
-        _delete_source(result)
+        _delete_source(result, remove)
     return result
 
 
-def _delete_source(result: Result) -> None:
+def _delete_source(result: Result, remove: Callable[[], None]) -> None:
     try:
-        result.item.source.unlink()
+        remove()
         result.deleted = True
     except OSError as error:
         # カメラ側の保護(読み取り専用)やカードの書き込み禁止はそのまま残す

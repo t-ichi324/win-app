@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout, QWidget,
 )
 
-from . import config, core, drives
+from . import __version__, config, core, diagnose, drives, mtp
 
 LOG_PATH = Path(os.environ.get("APPDATA", Path.home())) / "PhotoImporter" / "log.txt"
 ASK_STAFF = "担当の人に知らせてください。"
@@ -80,7 +80,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("写真取り込み")
         self.resize(640, 440)
 
-        self.source = ""
+        self.source: str | mtp.Camera = ""
+        self.media = "カード"  # 案内の文に使う
         self.worker: Worker | None = None
 
         self.title = _label("title")
@@ -116,7 +117,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.show_state(
-            "写真を取り込みます", "SDカードかUSBを挿して、\n下のボタンを押してください。"
+            "写真を取り込みます", "SDカードやカメラをつないで、\n下のボタンを押してください。"
         )
         self.load_settings()
 
@@ -159,8 +160,8 @@ class MainWindow(QMainWindow):
 
     # ---- 取り込み元を探す ----
 
-    def find_source(self) -> str | None:
-        """ボタンが押された時点のUSBを調べる。決められないときは画面に理由を出す。"""
+    def find_source(self) -> str | mtp.Camera | None:
+        """ボタンが押された時点のUSBとカメラを調べる。決められないときは画面に理由を出す。"""
         if self.settings.source:
             return self.settings.source
         usable = [
@@ -168,20 +169,29 @@ class MainWindow(QMainWindow):
             if (d.has_dcim or (d.removable and self.settings.include_usb_without_dcim))
             and not _on_drive(self.settings.destination, d.root)
         ]
-        usable = [d for d in usable if d.has_dcim] or usable
-        if len(usable) == 1:
-            return usable[0].source
-        if usable:
+        try:
+            cameras = mtp.list_cameras()
+        except OSError as error:
+            write_log(str(error))
+            cameras = []
+        # DCIMのあるドライブとカメラを先に。どちらも無ければUSBメモリ
+        found = [d for d in usable if d.has_dcim] + cameras or usable
+        if len(found) == 1:
+            return found[0] if isinstance(found[0], mtp.Camera) else found[0].source
+        if found:
             # 削除もあり得るので、どれを取り込むかは勝手に決めない
-            names = "、".join(d.root[:2] for d in usable)
+            names = "、".join(
+                d.name if isinstance(d, mtp.Camera) else d.root[:2] for d in found
+            )
             self.show_state(
-                "SDカードやUSBが\n2つ以上あります",
-                f"取り込むものだけを挿して、もう一度押してください。\n({names})",
+                "SDカードやカメラが\n2つ以上あります",
+                f"取り込むものだけをつないで、もう一度押してください。\n({names})",
             )
         else:
             self.show_state(
-                "SDカードかUSBが\n見つかりません",
-                "挿し直して、少し待ってから\nもう一度押してください。",
+                "SDカードやカメラが\n見つかりません",
+                "つなぎ直して、少し待ってから\nもう一度押してください。\n"
+                "(カメラは電源を入れてください)",
             )
         return None
 
@@ -194,18 +204,21 @@ class MainWindow(QMainWindow):
         if source is None:
             return
         self.source = source
+        camera = isinstance(source, mtp.Camera)
+        self.media = "カメラ" if camera else "カード"
+        write_log(f"版{__version__} 取り込み元: {source}")
         options = self.settings.options(source)
         anchor = options.destination.anchor
         if anchor and not os.path.isdir(anchor):
             self.problem("写真の保存先が見つかりません", f"保存先: {options.destination}")
             return
-        if not os.path.isdir(source):
+        if not camera and not os.path.isdir(source):
             self.problem("取り込み元が見つかりません", f"取り込み元: {source}")
             return
         self.run_worker(
             lambda w: core.scan(options, w.progressed.emit, w.cancel), self.scan_done
         )
-        self.show_state("写真を探しています…", "カードを抜かないでください。")
+        self.show_state("写真を探しています…", self.keep_connected())
 
     def scan_done(self, items: list[core.Item]):
         options = self.settings.options(self.source)
@@ -213,7 +226,7 @@ class MainWindow(QMainWindow):
         done = len(items) - new
         if not new and not (done and options.delete_duplicates):
             detail = f"取り込み済み: {done}件\n" if done else ""
-            self.show_state("新しい写真はありません", detail + "カードを抜いても大丈夫です。")
+            self.show_state("新しい写真はありません", detail + self.safe_to_remove())
             return
         if options.delete_after_import and self.settings.confirm_delete:
             if not self.confirm_delete(new, done if options.delete_duplicates else 0):
@@ -225,21 +238,33 @@ class MainWindow(QMainWindow):
             ),
             lambda results: self.import_done(results, len(items)),
         )
-        self.show_state("取り込んでいます…", "カードを抜かないでください。")
+        self.show_state("取り込んでいます…", self.keep_connected())
 
     # ---- 取り込み ----
+
+    def keep_connected(self) -> str:
+        if self.media == "カメラ":
+            return "カメラの電源やケーブルは、そのままにしてください。"
+        return "カードを抜かないでください。"
+
+    def safe_to_remove(self) -> str:
+        if self.media == "カメラ":
+            return "カメラを外しても大丈夫です。"
+        return "カードを抜いても大丈夫です。"
 
     def confirm_delete(self, new: int, done: int) -> bool:
         lines = []
         if new:
-            lines.append(f"新しい写真 {new}件を取り込んで、カードから消します。")
+            # カメラは読み出すまで取り込み済みか分からないので、「新しい」とは言わない
+            kind = "カメラの写真" if self.media == "カメラ" else "新しい写真"
+            lines.append(f"{kind} {new}件を取り込んで、{self.media}から消します。")
         if done:
-            lines.append(f"取り込み済みの写真 {done}件も、カードから消します。")
+            lines.append(f"取り込み済みの写真 {done}件も、{self.media}から消します。")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("確認")
         box.setText(
-            "\n".join(lines) + "\n消した写真は、カードには戻せません。\n\nよろしいですか?"
+            "\n".join(lines) + "\n消した写真は、" + self.media + "には戻せません。\n\nよろしいですか?"
         )
         yes = box.addButton("はい", QMessageBox.ButtonRole.YesRole)
         box.setDefaultButton(box.addButton("いいえ", QMessageBox.ButtonRole.NoRole))
@@ -259,10 +284,10 @@ class MainWindow(QMainWindow):
 
         notes = []
         if deleted:
-            notes.append(f"カードから{deleted}件を消しました。")
+            notes.append(f"{self.media}から{deleted}件を消しました。")
         kept = sum(1 for r in results if r.message and r.status != "error")
         if kept:
-            notes.append(f"{kept}件はカードに残しました。")
+            notes.append(f"{kept}件は{self.media}に残しました。")
 
         if errors:
             self.problem(
@@ -277,7 +302,7 @@ class MainWindow(QMainWindow):
             self.show_state("中止しました", "\n".join([f"取り込んだ写真: {copied}件"] + notes))
         else:
             title = f"{copied}件を\n取り込みました" if copied else "終わりました"
-            self.show_state(title, "\n".join(notes + ["カードを抜いても大丈夫です。"]))
+            self.show_state(title, "\n".join(notes + [self.safe_to_remove()]))
 
     def problem(self, title: str, detail: str):
         write_log(f"{title} / {detail}")
@@ -313,7 +338,7 @@ class MainWindow(QMainWindow):
 
     def show_progress(self, number: int, total: int, name: str):
         if number:
-            self.detail.setText(f"カードを抜かないでください。\n{number}件目 / 全{total}件")
+            self.detail.setText(f"{self.keep_connected()}\n{number}件目 / 全{total}件")
 
     def show_fraction(self, value: float):
         self.progress.setRange(0, 1000)
@@ -345,6 +370,21 @@ def _on_drive(path, root: str) -> bool:
     return str(path).upper().startswith(root[:2].upper())
 
 
+def run_diagnose():
+    """実機の情報を書き出して、メモ帳で開く。"""
+    report = config.default_path().with_name("診断結果.txt")
+    box = QMessageBox(QMessageBox.Icon.Information, "診断", "調べています…\nしばらくお待ちください。")
+    box.setStandardButtons(QMessageBox.StandardButton.NoButton)
+    box.show()
+    QApplication.processEvents()
+    try:
+        diagnose.run(report)
+        subprocess.Popen(["notepad.exe", str(report)])
+    except OSError as error:
+        box.hide()
+        QMessageBox.warning(None, "診断", f"書き出せませんでした。\n{error}")
+
+
 def main():
     if sys.platform == "win32":
         # ソースから起動してもタスクバーに自分のアイコンが出るようにする
@@ -352,6 +392,9 @@ def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
     app.setStyleSheet(STYLE)
+    if "--diagnose" in sys.argv:
+        run_diagnose()
+        return
     window = MainWindow(config.default_path())
     window.show()
     sys.exit(app.exec())
