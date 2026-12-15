@@ -17,6 +17,7 @@ from typing import Callable
 if sys.platform == "win32":
     import pythoncom
     import pywintypes
+    import win32timezone  # noqa: F401  日時の読み取りでpywin32が内部で使う。無いとexeに入らない
     from win32com.propsys import propsys
     from win32com.shell import shell, shellcon
 
